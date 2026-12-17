@@ -1,0 +1,97 @@
+name: Queue reviewed game updates
+"on":
+  pull_request_target:
+    branches: ['main']
+    types: [opened, reopened, ready_for_review, synchronize, edited]
+permissions: {}
+concurrency:
+  group: game-queue-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  queue:
+    if: github.event.pull_request.draft == false && github.repository == 'ZacharyWiedrick/Summit-Diary-official'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      # Trusted default-branch code only. Never check out a PR, run build scripts,
+      # restore a cache, import PR artifacts, or interpolate PR text into this job.
+      - name: Ask GitHub to merge only after all native requirements pass
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_BRANCH: 'main'
+          RELEASE_OWNERS: '@ZacharyWiedrick'
+        run: |
+          """Run inline from the default branch. No pull request files are executed."""
+          import base64
+          import json
+          import os
+          import re
+          import urllib.request
+          from urllib.parse import quote
+          
+          
+          def github(path, payload=None):
+              class NoRedirect(urllib.request.HTTPRedirectHandler):
+                  def redirect_request(self, *args):
+                      return None
+          
+              req = urllib.request.Request("https://api.github.com" + path,
+                  data=None if payload is None else json.dumps(payload).encode(),
+                  headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                           "Accept": "application/vnd.github+json", "Content-Type": "application/json",
+                           "X-GitHub-Api-Version": "2026-03-10"})
+              with urllib.request.build_opener(NoRedirect()).open(req, timeout=20) as response:
+                  return json.load(response)
+          
+          
+          def queue(event, api, repo, branch, owners):
+              number = int(event["number"])
+              root = "/repos/" + repo
+              current = api(root + "/pulls/" + str(number))
+              sha = current["head"]["sha"]
+              if (current["state"] != "open" or current["draft"] or current.get("auto_merge")
+                      or current["base"]["ref"] != branch or current["base"]["repo"]["full_name"] != repo
+                      or current["node_id"] != event["pull_request"]["node_id"]
+                      or sha != event["pull_request"]["head"]["sha"]):
+                  print("No action needed for this revision.")
+                  return
+              if not re.fullmatch("[0-9a-f]{40}", sha):
+                  raise SystemExit("Invalid commit ID.")
+              encoded = quote(branch, safe="")
+              code = api(root + "/contents/.github/CODEOWNERS?ref=" + encoded)
+              if base64.b64decode(code["content"]).decode().strip() != "* " + owners:
+                  raise SystemExit("Ownership changed. Check the release configuration.")
+              rules = api(root + "/rules/branches/" + encoded + "?per_page=100")
+              app_id = api("/apps/netlify")["id"]
+              required = ("require_code_owner_review", "require_last_push_approval",
+                          "dismiss_stale_reviews_on_push", "required_review_thread_resolution")
+              reviews = [r["parameters"] for r in rules if r["type"] == "pull_request"]
+              checks = [r["parameters"] for r in rules if r["type"] == "required_status_checks"]
+              if not any(r.get("required_approving_review_count", 0) >= 1
+                         and all(r.get(k) is True for k in required) for r in reviews):
+                  raise SystemExit("Owner approval rules are missing.")
+              if not any(c.get("strict_required_status_checks_policy") is True
+                         and any(s.get("integration_id") == app_id for s in c["required_status_checks"])
+                         for c in checks):
+                  raise SystemExit("Netlify is not a required, trusted status provider.")
+              if not {"deletion", "non_fast_forward"}.issubset({r["type"] for r in rules}):
+                  raise SystemExit("Branch protection incomplete.")
+              result = api("/graphql", {"query": """
+                mutation Queue($input: EnablePullRequestAutoMergeInput!) {
+                  enablePullRequestAutoMerge(input: $input) { pullRequest { number } }
+                }""", "variables": {"input": {"pullRequestId": current["node_id"],
+                    "expectedHeadOid": sha, "mergeMethod": "SQUASH",
+                    "commitHeadline": "Game update (#%d)" % number, "commitBody": ""}}})
+              if result.get("errors") or not (result.get("data") or {}).get("enablePullRequestAutoMerge"):
+                  raise SystemExit("GitHub declined auto-merge. Check the PR and active rules.")
+              print("GitHub will wait for required approval, up-to-date checks and resolved threads.")
+          
+          
+          if __name__ == "__main__":
+              with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as stream:
+                  queue(json.load(stream), github, os.environ["GITHUB_REPOSITORY"],
+                        os.environ["RELEASE_BRANCH"], os.environ["RELEASE_OWNERS"])
