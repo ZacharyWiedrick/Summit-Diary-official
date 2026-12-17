@@ -23,7 +23,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_BRANCH: 'main'
-          RELEASE_OWNERS: '@ZacharyWiedrick'
+          RELEASE_OWNERS: '@zane477'
         run: |
           """Run inline from the default branch. No pull request files are executed."""
           import base64
